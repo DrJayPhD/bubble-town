@@ -132,7 +132,10 @@ const PDFDB = {
   del(id){ return this.run('readwrite', st=>st.delete(id)).catch(()=>{}); },
 };
 // everything that changes what is printed
-function pdfSig(){ const P = proj; return JSON.stringify([P.title, P.level, P.tonic, P.mode, P.outTonic, P.bpm, P.offset, P.tsNum, P.tsDen, P.crate, P.moct, P.showChords, P.showRoman, P.chordEdits]); }
+function pdfSig(){ const P = proj;
+  // a short hash of the notes and lyrics, so a PDF made before they changed is not handed back
+  const raw = JSON.stringify([P.src, P.lyrics || null]); let h = 0; for(let i=0; i<raw.length; i++) h = (h*31 + raw.charCodeAt(i)) | 0;
+  return JSON.stringify([P.title, P.level, P.tonic, P.mode, P.outTonic, P.bpm, P.offset, P.tsNum, P.tsDen, P.crate, P.moct, P.showChords, P.showRoman, P.chordEdits, h]); }
 function pdfFile(rec){ return new File([rec.data], rec.name, {type:'application/pdf'}); }
 function openPdf(rec){ download(new Blob([rec.data], {type:'application/pdf'}), rec.name); }
 async function sharePdf(rec){
@@ -435,6 +438,8 @@ function chordsFor(P, G, harm, bass){
   }
   return segs;
 }
+// the words sung during a slot of the score (start and length in sixteenths)
+function lyricsIn(A, u, len){ return (A.lyrics || []).filter(l=>l.u >= u && l.u < u + len).map(l=>l.w).join(' '); }
 function nearest(pc, around){ let p = pc; while(p < around - 6) p += 12; while(p >= around + 6) p -= 12; return p; }
 function arrange(P){
   const G = geom(P);
@@ -496,7 +501,14 @@ function arrange(P){
   const lastQ = Math.max(G.barQ, ...rh.concat(lh).map(n=>n.q + n.d), segs.length ? segs[segs.length - 1].q + segs[segs.length - 1].len : 0);
   const firstQ = Math.min(0, ...rh.concat(lh).map(n=>n.q));
   const startBar = Math.floor(firstQ / G.barQ);
-  return {G, rh:rh.map(sh), lh:lh.map(sh), segs:segs.map(s=>Object.assign({}, s, {root:(s.root + T + 12) % 12})),
+  // lyrics: [[seconds, word], …]; each word goes on the right-hand note that starts nearest to it
+  const ons = [...new Set(rh.map(n=>Math.round(n.q*4)))].sort((a, b)=>a - b);
+  const lyrics = (P.lyrics || []).map(([t, w])=>{
+    const u = Math.round(toQ(t, P, G)*4); let best = u, bd = 3;
+    for(const o of ons){ const d = Math.abs(o - u); if(d < bd){ bd = d; best = o; } if(o > u + 3) break; }
+    return {u:best, w};
+  }).sort((a, b)=>a.u - b.u);
+  return {G, rh:rh.map(sh), lh:lh.map(sh), lyrics, segs:segs.map(s=>Object.assign({}, s, {root:(s.root + T + 12) % 12})),
           bars:Math.ceil(lastQ / G.barQ) - startBar, startBar,
           tonic:(P.tonic + T + 12) % 12, mode:P.mode, flats:keyFlats((P.tonic + T + 12) % 12, P.mode)};
 }
@@ -597,6 +609,7 @@ function engrave(el, A, P, opts){
   let prevT = null, prevB = null;
   lines.forEach((ln, li)=>{
     const y = top + li * SYS_H + 30;
+    let lyricEnd = -1e9;                       // where the last word on this line ends, so words never run together
     let x = 10;
     ln.forEach((cell, ci)=>{
       const first = ci === 0;
@@ -614,8 +627,6 @@ function engrave(el, A, P, opts){
       const cuts = A.segs.filter(s=>Math.round(s.q*4) >= m0 && Math.round(s.q*4) < m0 + A.G.units).map(s=>Math.round(s.q*4) - m0);
       const tS = slotsFor(A.rh, cell.m, A, cuts), bS = slotsFor(A.lh, cell.m, A, cuts);
       const tN = tS.map(s=>vfNote(s, 'treble', A.flats)), bN = bS.map(s=>vfNote(s, 'bass', A.flats));
-      tS.forEach((s, i)=>{ const sg = segAt[m0 + s.u];
-        if(sg && P.showChords) tN[i].addModifier(new VF.Annotation(chordName(sg.root, sg.qual, A.flats)).setFont('Arial', 14, 'bold').setVerticalJustification(VF.Annotation.VerticalJustify.TOP), 0); });
       bS.forEach((s, i)=>{ const sg = segAt[m0 + s.u];
         if(sg && P.showRoman) bN[i].addModifier(new VF.Annotation(roman(sg.root, sg.qual, A.tonic, A.mode)).setFont('Times', 14, 'italic').setVerticalJustification(VF.Annotation.VerticalJustify.BOTTOM), 0); });
       const vT = new VF.Voice({num_beats:P.tsNum, beat_value:P.tsDen}).setMode(VF.Voice.Mode.SOFT).addTickables(tN);
@@ -624,13 +635,39 @@ function engrave(el, A, P, opts){
       const beamsT = VF.Beam.generateBeams(tN.filter(n=>!n.isRest())), beamsB = VF.Beam.generateBeams(bN.filter(n=>!n.isRest()));
       new VF.Formatter().joinVoices([vT]).joinVoices([vB]).format([vT, vB], sT.getNoteEndX() - sx - 12);
       vT.draw(ctx, sT); vB.draw(ctx, sB);
+      // chord names on one line above the treble staff, lyrics on one line below it
+      const text = (str, x, y, font, size, style)=>{ ctx.save(); ctx.setFont(font, size, style === 'bold' ? 'bold' : 'normal', style === 'italic' ? 'italic' : 'normal'); ctx.fillText(str, x, y); ctx.restore(); };
+      // a piano part carries the words as a small cue line above the staff, out of the left hand's way
+      const w0 = w;                            // this bar's width (the loop below names each word w)
+      const cue = P.lyricsAbove, chordY = sT.getYForLine(0) - (cue ? 34 : 26), lyricY = cue ? sT.getYForLine(0) - 14 : sT.getYForLine(4) + 38;
+      tS.forEach((s, i)=>{
+        const nx = tN[i].getAbsoluteX();
+        const sg = segAt[m0 + s.u];
+        if(sg && P.showChords) text(chordName(sg.root, sg.qual, A.flats), nx, chordY, 'Arial', 15, 'bold');
+        const w = lyricsIn(A, m0 + s.u, s.len);
+        if(w){ let lx = Math.max(nx - 2, lyricEnd + 4);
+          if(ci === ln.length - 1){ ctx.save(); ctx.setFont('Times', cue ? 11 : 13, 'normal', cue ? 'italic' : 'normal');
+            let ww = w.length * 8; try{ ww = ctx.measureText(w).width; }catch(e){} ctx.restore();
+            lx = Math.min(lx, x + w0 - ww - 4); }                // keep the last word on the line inside the page
+          text(w, lx, lyricY, 'Times', cue ? 11 : 13, cue ? 'italic' : 'normal');
+          ctx.save(); ctx.setFont('Times', cue ? 11 : 13, 'normal', cue ? 'italic' : 'normal');
+          let wd = w.length * (cue ? 7 : 8); try{ wd = ctx.measureText(w).width; }catch(e){}
+          ctx.restore(); lyricEnd = lx + wd; }
+      });
       beamsT.concat(beamsB).forEach(b=>b.setContext(ctx).draw());
       // ties, including across barlines and line breaks
-      const tie = (prev, cur, slot)=>{ if(prev && slot.tieIn){ const idx = slot.keys.map((_, i)=>i);
-        try{ new VF.StaveTie({first_note:prev.n, last_note:cur, first_indices:idx.map(i=>Math.min(i, prev.k - 1)), last_indices:idx}).setContext(ctx).draw(); }catch(e){} } };
-      tS.forEach((s, i)=>{ if(!s.rest){ tie(prevT, tN[i], s); prevT = {n:tN[i], k:s.keys.length}; } else prevT = null;
+      // a tie that crosses a line break is drawn as two halves: out of the old line, into the new one
+      const tie = (prev, cur, slot)=>{ if(prev && slot.tieIn){ const idx = slot.keys.map((_, i)=>i), fi = idx.map(i=>Math.min(i, prev.k - 1));
+        try{
+          if(prev.line === li) new VF.StaveTie({first_note:prev.n, last_note:cur, first_indices:fi, last_indices:idx}).setContext(ctx).draw();
+          else new VF.StaveTie({first_note:null, last_note:cur, first_indices:fi, last_indices:idx}).setContext(ctx).draw();
+        }catch(e){} } };
+      const tieOutOfLine = prev=>{ if(prev && prev.tieOut && prev.line !== li && !prev.closed){ prev.closed = true; const idx = Array.from({length:prev.k}, (_, i)=>i);
+        try{ new VF.StaveTie({first_note:prev.n, last_note:null, first_indices:idx, last_indices:idx}).setContext(ctx).draw(); }catch(e){} } };
+      if(first){ tieOutOfLine(prevT); tieOutOfLine(prevB); }
+      tS.forEach((s, i)=>{ if(!s.rest){ tie(prevT, tN[i], s); prevT = {n:tN[i], k:s.keys.length, line:li, tieOut:s.tieOut}; } else prevT = null;
         marks.push({q:(m0 + s.u)/4, x:tN[i].getAbsoluteX(), line:li}); });
-      bS.forEach((s, i)=>{ if(!s.rest){ tie(prevB, bN[i], s); prevB = {n:bN[i], k:s.keys.length}; } else prevB = null; });
+      bS.forEach((s, i)=>{ if(!s.rest){ tie(prevB, bN[i], s); prevB = {n:bN[i], k:s.keys.length, line:li, tieOut:s.tieOut}; } else prevB = null; });
       marks.push({q:(m0 + A.G.units)/4, x:x + w, line:li, end:true});
       x += w;
     });
@@ -993,6 +1030,14 @@ $('#pdfBtn').onclick = async ()=>{
   btn.disabled = true; btn.textContent = 'Making PDF…';
   try{
     const svgs = renderPages();
+    // svg2pdf drops VexFlow's text (chord names, lyrics, bar numbers): give it plain px sizes, a fill and a PDF font
+    for(const s of svgs) s.svg.querySelectorAll('text').forEach(t=>{
+      const fs = t.getAttribute('font-size') || '10pt', v = parseFloat(fs);
+      t.setAttribute('font-size', String(/pt$/.test(fs) ? v * 4/3 : v));
+      t.setAttribute('fill', t.getAttribute('fill') || '#000');
+      const it = t.getAttribute('font-style') === 'italic';
+      t.setAttribute('font-family', /times|georgia|serif/i.test(t.getAttribute('font-family') || '') || it ? 'times' : 'helvetica');
+    });
     const doc = new jspdf.jsPDF({unit:'pt', format:'letter'});
     const pw = doc.internal.pageSize.getWidth(), M = 36, scale = (pw - 2*M) / 760;
     for(let i=0; i<svgs.length; i++){
@@ -1044,15 +1089,17 @@ function musicXml(){
 <score-partwise version="4.0"><work><work-title>${esc(proj.title)}</work-title></work>
 <identification><encoding><software>Cover Studio</software></encoding></identification>
 <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list><part id="P1">`;
-  const noteXml = (s, staff, voice)=>{
+  const noteXml = (s, staff, voice, words)=>{
     const [type, dot] = TYPES[s.len];
+    const lyr = words ? `<lyric number="1"><syllabic>single</syllabic><text>${esc(words)}</text></lyric>` : '';
     if(s.rest) return `<note><rest/><duration>${s.len}</duration><voice>${voice}</voice><type>${type}</type>${dot ? '<dot/>' : ''}<staff>${staff}</staff></note>`;
     return s.keys.map((p, i)=>{ const sp = spell(p, A.flats);
       const ties = (s.tieIn ? '<tie type="stop"/>' : '') + (s.tieOut ? '<tie type="start"/>' : '');
       const tied = (s.tieIn ? '<tied type="stop"/>' : '') + (s.tieOut ? '<tied type="start"/>' : '');
-      return `<note>${i ? '<chord/>' : ''}<pitch><step>${sp.step}</step>${sp.alter ? `<alter>${sp.alter}</alter>` : ''}<octave>${sp.oct}</octave></pitch><duration>${s.len}</duration>${ties}<voice>${voice}</voice><type>${type}</type>${dot ? '<dot/>' : ''}<staff>${staff}</staff>${tied ? `<notations>${tied}</notations>` : ''}</note>`; }).join('');
+      return `<note>${i ? '<chord/>' : ''}<pitch><step>${sp.step}</step>${sp.alter ? `<alter>${sp.alter}</alter>` : ''}<octave>${sp.oct}</octave></pitch><duration>${s.len}</duration>${ties}<voice>${voice}</voice><type>${type}</type>${dot ? '<dot/>' : ''}<staff>${staff}</staff>${tied ? `<notations>${tied}</notations>` : ''}${i ? '' : lyr}</note>`; }).join('');
   };
   const segAt = {}; A.segs.forEach(s=>{ segAt[Math.round(s.q*4)] = s; });
+  let carry = '';
   for(let m=A.startBar; m<A.startBar + A.bars; m++){
     const m0 = m * U;
     const cuts = A.segs.filter(s=>Math.round(s.q*4) >= m0 && Math.round(s.q*4) < m0 + U).map(s=>Math.round(s.q*4) - m0);
@@ -1063,7 +1110,9 @@ function musicXml(){
       const sg = segAt[m0 + s.u];
       if(sg && proj.showChords){ const n = (A.flats ? FLAT : SHARP)[sg.root];
         x += `<harmony><root><root-step>${n[0]}</root-step>${n.length > 1 ? `<root-alter>${n[1] === '#' ? 1 : -1}</root-alter>` : ''}</root><kind text="${QUAL[sg.qual].sym}">${KINDS[sg.qual]}</kind><staff>1</staff></harmony>`; }
-      x += noteXml(s, 1, 1);
+      // words that fall on a rest wait for the next note
+      const w = [carry, lyricsIn(A, m0 + s.u, s.len)].filter(Boolean).join(' ');
+      if(s.rest){ carry = w; x += noteXml(s, 1, 1); } else { carry = ''; x += noteXml(s, 1, 1, w); }
     }
     x += `<backup><duration>${U}</duration></backup>`;
     for(const s of slotsFor(A.lh, m, A, cuts)){
